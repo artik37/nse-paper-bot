@@ -1,0 +1,39 @@
+name: NSE Paper Trading Bot
+
+on:
+  schedule:
+    # Runs at 03:37 UTC = 09:07 AM IST, Monday through Friday
+    - cron: '37 3 * * 1-5'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  trade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 380
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install yfinance pandas numpy pytz
+
+      - name: Run Paper Trading Bot
+        run: python paper_trader.py
+
+      - name: Save Paper Trade Logs
+        if: always()
+        run: |
+          git config user.name "PaperBot"
+          git config user.email "bot@users.noreply.github.com"
+          git add paper_trades_log.csv
+          git commit -m "Update paper trades log" || exit 0
+          git push
