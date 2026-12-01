@@ -2,9 +2,16 @@ name: NSE Paper Trading Bot
 
 on:
   schedule:
-    # Runs at 03:37 UTC = 09:07 AM IST, Monday through Friday
+    # Primary trigger: 03:37 UTC = 09:07 AM IST (Mon-Fri)
     - cron: '37 3 * * 1-5'
+    # Backup trigger: 03:52 UTC = 09:22 AM IST (Mon-Fri)
+    - cron: '52 3 * * 1-5'
   workflow_dispatch:
+
+# Prevents the 9:22 AM backup from starting a second bot if 9:07 AM is already running
+concurrency:
+  group: nse-paper-bot-session
+  cancel-in-progress: false
 
 permissions:
   contents: write
