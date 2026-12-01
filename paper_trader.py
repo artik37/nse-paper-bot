@@ -41,57 +41,70 @@ def log_trade(row):
         writer.writerow(row)
 
 def get_opening_ranges_and_atr():
-    """Fetches recent 15m data for NIFTY 50 and our 6 stocks to establish 9:15-9:30 ORB & ATR."""
-    print(f"[{now_ist().strftime('%H:%M:%S')}] Fetching 9:15-9:30 AM Opening Ranges & ATR...")
+    """Fetches recent 15m data with retries in case Yahoo Finance delays the 9:15 AM candle."""
     all_symbols = [INDEX_TICKER] + TICKERS
-    data = yf.download(all_symbols, period="5d", interval="15m", group_by="ticker", progress=False)
-    setups = {}
-    nifty_orb = None
     today = now_ist().date()
 
-    # 1. Extract NIFTY 50 Opening Range
-    nifty_df = data[INDEX_TICKER].dropna().copy()
-    if not nifty_df.empty:
-        nifty_df.index = nifty_df.index.tz_convert("Asia/Kolkata")
-        nifty_today = nifty_df[nifty_df.index.date == today].between_time("09:15", "09:15")
-        if not nifty_today.empty:
-            nifty_orb = {
-                "open": float(nifty_today["Open"].iloc[0]),
-                "high": float(nifty_today["High"].iloc[0]),
-                "low": float(nifty_today["Low"].iloc[0])
-            }
-            print(f"  NIFTY 50       | 9:15 Open: {nifty_orb['open']:.2f} | ORB Low: {nifty_orb['low']:.2f}")
+    for attempt in range(1, 5):
+        print(f"[{now_ist().strftime('%H:%M:%S')}] Attempt {attempt}/4: Fetching 9:15-9:30 AM Opening Ranges...")
+        data = yf.download(all_symbols, period="5d", interval="15m", group_by="ticker", progress=False)
+        setups = {}
+        nifty_orb = None
 
-    # 2. Extract Stock Opening Ranges & 14-Period ATR
-    for ticker in TICKERS:
-        df = data[ticker].dropna().copy()
-        if df.empty:
-            continue
-        df.index = df.index.tz_convert("Asia/Kolkata")
+        # 1. Extract NIFTY 50 Opening Range
+        if INDEX_TICKER in data:
+            nifty_df = data[INDEX_TICKER].dropna().copy()
+            if not nifty_df.empty:
+                nifty_df.index = nifty_df.index.tz_convert("Asia/Kolkata")
+                nifty_today = nifty_df[nifty_df.index.date == today].between_time("09:15", "09:15")
+                if not nifty_today.empty:
+                    nifty_orb = {
+                        "open": float(nifty_today["Open"].iloc[0]),
+                        "high": float(nifty_today["High"].iloc[0]),
+                        "low": float(nifty_today["Low"].iloc[0])
+                    }
 
-        tr = np.maximum(
-            df["High"] - df["Low"],
-            np.maximum(
-                abs(df["High"] - df["Close"].shift(1)),
-                abs(df["Low"] - df["Close"].shift(1))
+        # 2. Extract Stock Opening Ranges & 14-Period ATR
+        for ticker in TICKERS:
+            if ticker not in data:
+                continue
+            df = data[ticker].dropna().copy()
+            if df.empty:
+                continue
+            df.index = df.index.tz_convert("Asia/Kolkata")
+
+            tr = np.maximum(
+                df["High"] - df["Low"],
+                np.maximum(
+                    abs(df["High"] - df["Close"].shift(1)),
+                    abs(df["Low"] - df["Close"].shift(1))
+                )
             )
-        )
-        df["ATR"] = tr.rolling(14).mean()
+            df["ATR"] = tr.rolling(14).mean()
 
-        today_df = df[df.index.date == today]
-        first_candle = today_df.between_time("09:15", "09:15")
-        if first_candle.empty or pd.isna(first_candle["ATR"].iloc[0]):
-            continue
+            today_df = df[df.index.date == today]
+            first_candle = today_df.between_time("09:15", "09:15")
+            if first_candle.empty or pd.isna(first_candle["ATR"].iloc[0]):
+                continue
 
-        setups[ticker] = {
-            "orb_high": float(first_candle["High"].iloc[0]),
-            "orb_vol": float(first_candle["Volume"].iloc[0]),
-            "atr": float(first_candle["ATR"].iloc[0]),
-            "traded_today": False
-        }
-        print(f"  {ticker:14s} | ORB High: ₹{setups[ticker]['orb_high']:.2f} | ATR: ₹{setups[ticker]['atr']:.2f}")
+            setups[ticker] = {
+                "orb_high": float(first_candle["High"].iloc[0]),
+                "orb_vol": float(first_candle["Volume"].iloc[0]),
+                "atr": float(first_candle["ATR"].iloc[0]),
+                "traded_today": False
+            }
 
-    return nifty_orb, setups
+        if setups:
+            if nifty_orb:
+                print(f"  NIFTY 50       | 9:15 Open: {nifty_orb['open']:.2f} | ORB Low: {nifty_orb['low']:.2f}")
+            for t, s in setups.items():
+                print(f"  {t:14s} | ORB High: ₹{s['orb_high']:.2f} | ATR: ₹{s['atr']:.2f}")
+            return nifty_orb, setups
+
+        print("9:15 AM candle not ready yet. Waiting 60 seconds before retry...")
+        time.sleep(60)
+
+    return None, {}
 
 def is_nifty_bullish(nifty_orb):
     """Returns True only if NIFTY 50 is trading above its 9:15 AM open and above its 9:30 ORB low."""
@@ -141,7 +154,8 @@ def run_paper_bot():
 
     nifty_orb, setups = get_opening_ranges_and_atr()
     if not setups:
-        print("Could not fetch today's 9:15 AM candles (market holiday or weekend).")
+        print("Could not fetch today's 9:15 AM candles (market holiday or data delay).")
+        log_trade([now_ist().date(), "SYSTEM", "-", 0, 0, 0, 0, now_ist().strftime("%H:%M:%S"), 0, "NO_DATA_OR_HOLIDAY", 0.0])
         return
 
     open_positions = {}
@@ -232,6 +246,10 @@ def run_paper_bot():
             round(pos["sl"], 2), round(pos["target"], 2), pos["qty"],
             now_ist().strftime("%H:%M:%S"), round(exit_price, 2), "EOD", round(pnl, 2)
         ])
+
+    # Log a heartbeat row if 0 trades triggered all day so CSV always confirms the bot ran
+    if trades_taken == 0:
+        log_trade([now_ist().date(), "NONE", "-", 0, 0, 0, 0, now_ist().strftime("%H:%M:%S"), 0, "NO_SETUP_TRIGGERED", 0.0])
 
     print(f"\n=== SESSION COMPLETE | Final Daily Paper P&L: ₹{daily_pnl:.2f} ===")
 
