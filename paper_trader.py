@@ -144,6 +144,11 @@ def run_paper_bot():
     print("=== SAFE PAPER-TRADING BOT STARTED (ZERO REAL ORDERS) ===")
     print(f"Virtual Capital: ₹{PAPER_CAPITAL:.2f} | Logging to: {LOG_FILE}\n")
 
+    # Safety guard: exit immediately if triggered way before market open (prevents hitting GitHub's 6h limit)
+    if now_ist().time() < dtime(9, 10):
+        print(f"[{now_ist().strftime('%H:%M:%S')}] Too early (before 9:10 AM IST). Exiting so we don't hit the 6-hour limit.")
+        return
+
     while now_ist().time() < dtime(9, 30):
         print(f"[{now_ist().strftime('%H:%M:%S')}] Waiting for 9:30 AM Opening Range to complete...")
         time.sleep(15)
