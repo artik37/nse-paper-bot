@@ -2,13 +2,10 @@ name: NSE Paper Trading Bot
 
 on:
   schedule:
-    # Primary trigger: 03:37 UTC = 09:07 AM IST (Mon-Fri)
-    - cron: '37 3 * * 1-5'
-    # Backup trigger: 03:52 UTC = 09:22 AM IST (Mon-Fri)
-    - cron: '52 3 * * 1-5'
+    # 03:58 UTC = 09:28 AM IST (Mon-Fri) -> Finishes at 3:15 PM IST (5h 47m total, safely under GitHub's 6h limit)
+    - cron: '58 3 * * 1-5'
   workflow_dispatch:
 
-# Prevents the 9:22 AM backup from starting a second bot if 9:07 AM is already running
 concurrency:
   group: nse-paper-bot-session
   cancel-in-progress: false
@@ -19,7 +16,7 @@ permissions:
 jobs:
   trade:
     runs-on: ubuntu-latest
-    timeout-minutes: 380
+    timeout-minutes: 360
 
     steps:
       - name: Checkout repository
