@@ -181,16 +181,21 @@ def run_paper_bot():
             if not snap:
                 continue
 
-            # 1. Manage Open Paper Position
+            # 1. Manage Open Paper Position using live price (avoids false exits from pre-entry candle wicks)
             if ticker in open_positions:
                 pos = open_positions[ticker]
+
+                # Require at least 45 seconds after entry before checking exits
+                if (current_time - pos["entry_dt"]).total_seconds() < 45:
+                    continue
+
                 exit_reason = None
                 exit_price = snap["price"]
 
-                if snap["low"] <= pos["sl"]:
-                    exit_reason, exit_price = "SL", pos["sl"]
-                elif snap["high"] >= pos["target"]:
-                    exit_reason, exit_price = "Target", pos["target"]
+                if snap["price"] <= pos["sl"]:
+                    exit_reason, exit_price = "SL", snap["price"]
+                elif snap["price"] >= pos["target"]:
+                    exit_reason, exit_price = "Target", snap["price"]
 
                 if exit_reason:
                     pnl = (exit_price - pos["entry"]) * pos["qty"] - (pos["entry"] * pos["qty"] * COST_PCT)
@@ -229,7 +234,8 @@ def run_paper_bot():
                         "sl": sl,
                         "target": target,
                         "qty": qty,
-                        "entry_time": current_time.strftime("%H:%M:%S")
+                        "entry_time": current_time.strftime("%H:%M:%S"),
+                        "entry_dt": current_time
                     }
                     info["traded_today"] = True
                     trades_taken += 1
