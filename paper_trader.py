@@ -41,30 +41,30 @@ def log_trade(row):
         writer.writerow(row)
 
 def get_opening_ranges_and_atr():
-    """Fetches recent 15m data with retries in case Yahoo Finance delays the 9:15 AM candle."""
+    """Fetches 30-minute Opening Range (09:15 and 09:30 15m candles) and 14-period ATR."""
     all_symbols = [INDEX_TICKER] + TICKERS
     today = now_ist().date()
 
     for attempt in range(1, 5):
-        print(f"[{now_ist().strftime('%H:%M:%S')}] Attempt {attempt}/4: Fetching 9:15-9:30 AM Opening Ranges...")
+        print(f"[{now_ist().strftime('%H:%M:%S')}] Attempt {attempt}/4: Fetching 9:15-9:45 AM (30-min) Opening Ranges...")
         data = yf.download(all_symbols, period="5d", interval="15m", group_by="ticker", progress=False)
         setups = {}
         nifty_orb = None
 
-        # 1. Extract NIFTY 50 Opening Range
+        # 1. Extract NIFTY 50 30-Minute Opening Range (09:15 to 09:45 AM)
         if INDEX_TICKER in data:
             nifty_df = data[INDEX_TICKER].dropna().copy()
             if not nifty_df.empty:
                 nifty_df.index = nifty_df.index.tz_convert("Asia/Kolkata")
-                nifty_today = nifty_df[nifty_df.index.date == today].between_time("09:15", "09:15")
-                if not nifty_today.empty:
+                nifty_orb_candles = nifty_df[nifty_df.index.date == today].between_time("09:15", "09:30")
+                if len(nifty_orb_candles) >= 2:
                     nifty_orb = {
-                        "open": float(nifty_today["Open"].iloc[0]),
-                        "high": float(nifty_today["High"].iloc[0]),
-                        "low": float(nifty_today["Low"].iloc[0])
+                        "open": float(nifty_orb_candles["Open"].iloc[0]),
+                        "high": float(nifty_orb_candles["High"].max()),
+                        "low": float(nifty_orb_candles["Low"].min())
                     }
 
-        # 2. Extract Stock Opening Ranges & 14-Period ATR
+        # 2. Extract Stock 30-Minute Opening Ranges & 14-Period ATR
         for ticker in TICKERS:
             if ticker not in data:
                 continue
@@ -83,31 +83,31 @@ def get_opening_ranges_and_atr():
             df["ATR"] = tr.rolling(14).mean()
 
             today_df = df[df.index.date == today]
-            first_candle = today_df.between_time("09:15", "09:15")
-            if first_candle.empty or pd.isna(first_candle["ATR"].iloc[0]):
+            orb_candles = today_df.between_time("09:15", "09:30")
+            if len(orb_candles) < 2 or pd.isna(orb_candles["ATR"].iloc[-1]):
                 continue
 
             setups[ticker] = {
-                "orb_high": float(first_candle["High"].iloc[0]),
-                "orb_vol": float(first_candle["Volume"].iloc[0]),
-                "atr": float(first_candle["ATR"].iloc[0]),
+                "orb_high": float(orb_candles["High"].max()),
+                "orb_vol": float(orb_candles["Volume"].mean()),
+                "atr": float(orb_candles["ATR"].iloc[-1]),
                 "traded_today": False
             }
 
         if setups:
             if nifty_orb:
-                print(f"  NIFTY 50       | 9:15 Open: {nifty_orb['open']:.2f} | ORB Low: {nifty_orb['low']:.2f}")
+                print(f"  NIFTY 50       | 9:15 Open: {nifty_orb['open']:.2f} | 30m ORB Low: {nifty_orb['low']:.2f}")
             for t, s in setups.items():
-                print(f"  {t:14s} | ORB High: ₹{s['orb_high']:.2f} | ATR: ₹{s['atr']:.2f}")
+                print(f"  {t:14s} | 30m ORB High: ₹{s['orb_high']:.2f} | ATR: ₹{s['atr']:.2f}")
             return nifty_orb, setups
 
-        print("9:15 AM candle not ready yet. Waiting 60 seconds before retry...")
+        print("9:15-9:45 AM candles not ready yet. Waiting 60 seconds before retry...")
         time.sleep(60)
 
     return None, {}
 
 def is_nifty_bullish(nifty_orb):
-    """Returns True only if NIFTY 50 is trading above its 9:15 AM open and above its 9:30 ORB low."""
+    """Returns True only if NIFTY 50 is trading above its 9:15 AM open and above its 30-min ORB low."""
     if not nifty_orb:
         return True
     df = yf.download(INDEX_TICKER, period="1d", interval="15m", progress=False)
@@ -141,16 +141,17 @@ def get_live_snapshot(ticker):
 
 def run_paper_bot():
     init_csv()
-    print("=== SAFE PAPER-TRADING BOT STARTED (ZERO REAL ORDERS) ===")
+    print("=== SAFE PAPER-TRADING BOT V2 (30-MIN ORB | ZERO REAL ORDERS) ===")
     print(f"Virtual Capital: ₹{PAPER_CAPITAL:.2f} | Logging to: {LOG_FILE}\n")
 
-    # Safety guard: exit immediately if triggered way before market open (prevents hitting GitHub's 6h limit)
+    # Safety guard: exit immediately if triggered way before market open
     if now_ist().time() < dtime(9, 10):
-        print(f"[{now_ist().strftime('%H:%M:%S')}] Too early (before 9:10 AM IST). Exiting so we don't hit the 6-hour limit.")
+        print(f"[{now_ist().strftime('%H:%M:%S')}] Too early (before 9:10 AM IST). Exiting cleanly.")
         return
 
-    while now_ist().time() < dtime(9, 30):
-        print(f"[{now_ist().strftime('%H:%M:%S')}] Waiting for 9:30 AM Opening Range to complete...")
+    # Wait until 9:45 AM IST for the 30-minute Opening Range (9:15 - 9:45 AM) to complete
+    while now_ist().time() < dtime(9, 45):
+        print(f"[{now_ist().strftime('%H:%M:%S')}] Waiting for 9:45 AM (30-min Opening Range) to complete...")
         time.sleep(15)
 
     if now_ist().time() >= dtime(15, 15):
@@ -159,7 +160,7 @@ def run_paper_bot():
 
     nifty_orb, setups = get_opening_ranges_and_atr()
     if not setups:
-        print("Could not fetch today's 9:15 AM candles (market holiday or data delay).")
+        print("Could not fetch today's 9:15-9:45 AM candles (market holiday or data delay).")
         log_trade([now_ist().date(), "SYSTEM", "-", 0, 0, 0, 0, now_ist().strftime("%H:%M:%S"), 0, "NO_DATA_OR_HOLIDAY", 0.0])
         return
 
@@ -181,11 +182,10 @@ def run_paper_bot():
             if not snap:
                 continue
 
-            # 1. Manage Open Paper Position using live price (avoids false exits from pre-entry candle wicks)
+            # 1. Manage Open Paper Position using live price
             if ticker in open_positions:
                 pos = open_positions[ticker]
 
-                # Require at least 45 seconds after entry before checking exits
                 if (current_time - pos["entry_dt"]).total_seconds() < 45:
                     continue
 
@@ -258,7 +258,6 @@ def run_paper_bot():
             now_ist().strftime("%H:%M:%S"), round(exit_price, 2), "EOD", round(pnl, 2)
         ])
 
-    # Log a heartbeat row if 0 trades triggered all day so CSV always confirms the bot ran
     if trades_taken == 0:
         log_trade([now_ist().date(), "NONE", "-", 0, 0, 0, 0, now_ist().strftime("%H:%M:%S"), 0, "NO_SETUP_TRIGGERED", 0.0])
 
