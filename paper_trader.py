@@ -11,8 +11,8 @@ import numpy as np
 INDEX_TICKER = "^NSEI"  # NIFTY 50 Index used as broad market regime & chop filter
 TICKERS = [
     "BAJFINANCE.NS", "BHARTIARTL.NS", "RELIANCE.NS",
-    "AXISBANK.NS", "SBIN.NS", "LT.NS", "ICICIBANK.NS"
-]
+    "AXISBANK.NS", "TCS.NS", "LT.NS", "ICICIBANK.NS"
+]  # Replaced SBIN.NS with TCS.NS for better sector diversification
 STRATEGIES = ["S3_30M_RETEST_CLEAN", "S2_30M_RELAXED"]
 
 PAPER_CAPITAL = 50000.0       # ₹50,000 virtual capital per strategy
@@ -21,8 +21,10 @@ MAX_DAILY_LOSS_PCT = 0.02     # Kill-switch at -₹1,000 daily loss per strategy
 MAX_TRADES_PER_DAY = 3
 INTRADAY_LEVERAGE = 4.0
 COST_PCT = 0.0007             # Simulated 0.07% round-trip Indian taxes & slippage
-NIFTY_CHOP_BUFFER = 0.0015    # 0.15% (~35-40 pts) clearance outside 30m ORB to skip chop
+BE_BUFFER_PCT = 0.0008        # 0.08% buffer above/below entry for breakeven trail
+NIFTY_CHOP_BUFFER = 0.0015    # 0.15% (~35-40 pts) clearance outside 30m ORB
 MIN_RETEST_DELAY_SEC = 120    # Require >= 2 min between initial break and pullback
+SAME_DIR_SPACING_SEC = 90     # Anti-burst spacing instead of rigid 10-min lockout
 LOG_FILE = "paper_trades_log.csv"
 IST = pytz.timezone("Asia/Kolkata")
 
@@ -32,7 +34,6 @@ def now_ist():
 
 
 def init_csv():
-    """Creates CSV with Strategy and Side columns if missing."""
     expected_header = [
         "Date", "Strategy", "Stock", "Side", "EntryTime", "EntryPrice",
         "StopLoss", "Target", "Qty", "ExitTime", "ExitPrice", "Reason", "NetPnL"
@@ -48,7 +49,6 @@ def log_trade(row):
 
 
 def get_opening_ranges_and_context():
-    """Fetches 30-min Opening Range (09:15-09:45 AM), 14-period ATR, Overnight Gap, and Prior Day High/Low."""
     all_symbols = [INDEX_TICKER] + TICKERS
     today = now_ist().date()
 
@@ -58,7 +58,6 @@ def get_opening_ranges_and_context():
         setups = {}
         nifty_orb = None
 
-        # 1. NIFTY 50 30-Minute Opening Range
         if INDEX_TICKER in data:
             nifty_df = data[INDEX_TICKER].dropna().copy()
             if not nifty_df.empty:
@@ -71,7 +70,6 @@ def get_opening_ranges_and_context():
                         "low": float(nifty_orb_candles["Low"].min())
                     }
 
-        # 2. Stock Opening Ranges, ATR, Gap %, and Prior Day High/Low
         for ticker in TICKERS:
             if ticker not in data:
                 continue
@@ -142,7 +140,6 @@ def get_opening_ranges_and_context():
 
 
 def get_nifty_regime(nifty_orb):
-    """Returns 'BULLISH', 'BEARISH', or 'CHOP' using a 0.15% buffer outside NIFTY's 30-min ORB."""
     if not nifty_orb:
         return "CHOP"
     df = yf.download(INDEX_TICKER, period="1d", interval="15m", progress=False)
@@ -163,7 +160,6 @@ def get_nifty_regime(nifty_orb):
 
 
 def fetch_all_snapshots(tickers):
-    """Fetches latest intraday 15m data for all 7 stocks in a single batch call."""
     df_all = yf.download(tickers, period="1d", interval="15m", group_by="ticker", progress=False)
     snapshots = {}
     if df_all.empty:
@@ -200,25 +196,29 @@ def calculate_qty(entry, sl):
     return max(1, min(risk_qty, max_qty))
 
 
-def open_trade(state, strat, ticker, side, entry, sl, target, current_time):
+def open_trade(state, strat, ticker, side, entry, sl, target, atr, current_time):
     qty = calculate_qty(entry, sl)
     state[strat]["positions"][ticker] = {
         "side": side,
         "entry": entry,
         "sl": sl,
         "target": target,
+        "atr": atr,
+        "be_moved": False,
         "qty": qty,
         "entry_time": current_time.strftime("%H:%M:%S"),
         "entry_dt": current_time
     }
     state[strat]["traded"].add(ticker)
     state[strat]["trades_taken"] += 1
+    state[strat]["last_entry_dt"] = current_time
+    state[strat]["last_entry_side"] = side
     print(f"  [{strat}] {side} {ticker} | Qty: {qty} @ ₹{entry:.2f} | SL: ₹{sl:.2f} | Target: ₹{target:.2f}")
 
 
 def run_paper_bot():
     init_csv()
-    print("=== V4 PAPER BOT (S3_30M_RETEST_CLEAN + S2_30M_RELAXED | NIFTY 0.15% CHOP FILTER) ===")
+    print("=== V5 PAPER BOT (TCS REPLACES SBIN | BE TRAIL +1.0R | ANTI-BURST SPACING | S2 FIXED) ===")
     print(f"Strategies: {', '.join(STRATEGIES)}")
     print(f"Virtual Capital: ₹{PAPER_CAPITAL:.2f} per strategy | Logging to: {LOG_FILE}\n")
 
@@ -241,11 +241,13 @@ def run_paper_bot():
         return
 
     state = {
-        s: {"positions": {}, "traded": set(), "trades_taken": 0, "daily_pnl": 0.0}
+        s: {
+            "positions": {}, "traded": set(), "trades_taken": 0, "daily_pnl": 0.0,
+            "last_entry_dt": None, "last_entry_side": None
+        }
         for s in STRATEGIES
     }
 
-    # Genuine pullback state machine for S3_30M_RETEST_CLEAN
     retest_tracker = {
         t: {
             "long_broke_dt": None, "long_pulled_back": False, "long_pullback_dt": None,
@@ -263,7 +265,7 @@ def run_paper_bot():
             time.sleep(30)
             continue
 
-        # Update Retest State Machine (enforces >= 2 min delay before pullback counts)
+        # Update Retest State Machine
         for ticker, info in setups.items():
             snap = snapshots.get(ticker)
             if not snap:
@@ -271,7 +273,6 @@ def run_paper_bot():
             rt = retest_tracker[ticker]
             buffer = info["orb_high"] * 0.0025
 
-            # Long retest tracking
             if rt["long_broke_dt"] is None and snap["price"] > info["orb_high"]:
                 rt["long_broke_dt"] = current_time
             elif rt["long_broke_dt"] is not None and not rt["long_pulled_back"]:
@@ -281,7 +282,6 @@ def run_paper_bot():
                         rt["long_pulled_back"] = True
                         rt["long_pullback_dt"] = current_time
 
-            # Short retest tracking
             if rt["short_broke_dt"] is None and snap["price"] < info["orb_low"]:
                 rt["short_broke_dt"] = current_time
             elif rt["short_broke_dt"] is not None and not rt["short_pulled_back"]:
@@ -294,7 +294,7 @@ def run_paper_bot():
         for strat in STRATEGIES:
             st = state[strat]
 
-            # 1. Manage Open Positions
+            # 1. Manage Open Positions (with +1.0R Breakeven Trailing Stop)
             for ticker, pos in list(st["positions"].items()):
                 snap = snapshots.get(ticker)
                 if not snap or (current_time - pos["entry_dt"]).total_seconds() < 45:
@@ -304,13 +304,21 @@ def run_paper_bot():
                 exit_reason = None
 
                 if pos["side"] == "BUY":
+                    if not pos["be_moved"] and price >= pos["entry"] + (1.0 * pos["atr"]):
+                        pos["sl"] = pos["entry"] * (1 + BE_BUFFER_PCT)
+                        pos["be_moved"] = True
+                        print(f"  [{strat} BE TRAIL] {ticker} SL moved to breakeven ₹{pos['sl']:.2f}")
                     if price <= pos["sl"]:
-                        exit_reason = "SL"
+                        exit_reason = "BE_SL" if pos["be_moved"] else "SL"
                     elif price >= pos["target"]:
                         exit_reason = "Target"
                 else:
+                    if not pos["be_moved"] and price <= pos["entry"] - (1.0 * pos["atr"]):
+                        pos["sl"] = pos["entry"] * (1 - BE_BUFFER_PCT)
+                        pos["be_moved"] = True
+                        print(f"  [{strat} BE TRAIL] {ticker} SL moved to breakeven ₹{pos['sl']:.2f}")
                     if price >= pos["sl"]:
-                        exit_reason = "SL"
+                        exit_reason = "BE_SL" if pos["be_moved"] else "SL"
                     elif price <= pos["target"]:
                         exit_reason = "Target"
 
@@ -327,7 +335,7 @@ def run_paper_bot():
                     ])
                     del st["positions"][ticker]
 
-            # 2. Check New Entries (Only when NOT in CHOP, before 1:00 PM IST, above kill-switch)
+            # 2. Check New Entries (max 1 new entry per 30s loop)
             if regime == "CHOP":
                 continue
             if st["daily_pnl"] <= -(PAPER_CAPITAL * MAX_DAILY_LOSS_PCT):
@@ -335,21 +343,31 @@ def run_paper_bot():
             if st["trades_taken"] >= MAX_TRADES_PER_DAY or current_time.hour >= 13:
                 continue
 
+            entered_this_loop = False
             for ticker, info in setups.items():
-                if st["trades_taken"] >= MAX_TRADES_PER_DAY or ticker in st["traded"]:
+                if entered_this_loop or st["trades_taken"] >= MAX_TRADES_PER_DAY or ticker in st["traded"]:
                     continue
                 snap = snapshots.get(ticker)
                 if not snap:
                     continue
 
                 price = snap["price"]
-                vol_ok = snap["volume"] > (info["orb_vol"] * 0.6)
+                # Unblocked S2 volume check (0.20x opening avg instead of 0.60x)
+                vol_ok = snap["volume"] > (info["orb_vol"] * 0.20)
+
+                def spacing_ok(target_side):
+                    if st["last_entry_dt"] is None or st["last_entry_side"] != target_side:
+                        return True
+                    if (current_time - st["last_entry_dt"]).total_seconds() >= SAME_DIR_SPACING_SEC:
+                        return True
+                    return False
 
                 # --- STRATEGY: S3_30M_RETEST_CLEAN ---
                 if strat == "S3_30M_RETEST_CLEAN":
                     rt = retest_tracker[ticker]
                     if (
                         regime == "BULLISH"
+                        and spacing_ok("BUY")
                         and rt["long_pulled_back"]
                         and rt["long_pullback_dt"] is not None
                         and (current_time - rt["long_pullback_dt"]).total_seconds() >= 30
@@ -357,10 +375,12 @@ def run_paper_bot():
                         and price > info["orb_high"]
                         and price > snap["vwap"]
                     ):
-                        open_trade(state, strat, ticker, "BUY", price, price - 1.0 * info["atr"], price + 2.0 * info["atr"], current_time)
+                        open_trade(state, strat, ticker, "BUY", price, price - 1.0 * info["atr"], price + 2.0 * info["atr"], info["atr"], current_time)
+                        entered_this_loop = True
 
                     elif (
                         regime == "BEARISH"
+                        and spacing_ok("SHORT")
                         and rt["short_pulled_back"]
                         and rt["short_pullback_dt"] is not None
                         and (current_time - rt["short_pullback_dt"]).total_seconds() >= 30
@@ -368,7 +388,8 @@ def run_paper_bot():
                         and price < info["orb_low"]
                         and price < snap["vwap"]
                     ):
-                        open_trade(state, strat, ticker, "SHORT", price, price + 1.0 * info["atr"], price - 2.0 * info["atr"], current_time)
+                        open_trade(state, strat, ticker, "SHORT", price, price + 1.0 * info["atr"], price - 2.0 * info["atr"], info["atr"], current_time)
+                        entered_this_loop = True
 
                 # --- STRATEGY: S2_30M_RELAXED ---
                 elif strat == "S2_30M_RELAXED":
@@ -377,15 +398,17 @@ def run_paper_bot():
                     if not (coiled_ok and gap_ok and vol_ok):
                         continue
 
-                    if regime == "BULLISH" and price > info["orb_high"] and price > snap["vwap"]:
+                    if regime == "BULLISH" and spacing_ok("BUY") and price > info["orb_high"] and price > snap["vwap"]:
                         pdh_room_ok = (price > info["pdh"]) or ((info["pdh"] - price) >= 0.5 * info["atr"])
                         if pdh_room_ok:
-                            open_trade(state, strat, ticker, "BUY", price, price - 1.2 * info["atr"], price + 2.4 * info["atr"], current_time)
+                            open_trade(state, strat, ticker, "BUY", price, price - 1.2 * info["atr"], price + 2.4 * info["atr"], info["atr"], current_time)
+                            entered_this_loop = True
 
-                    elif regime == "BEARISH" and price < info["orb_low"] and price < snap["vwap"]:
+                    elif regime == "BEARISH" and spacing_ok("SHORT") and price < info["orb_low"] and price < snap["vwap"]:
                         pdl_room_ok = (price < info["pdl"]) or ((price - info["pdl"]) >= 0.5 * info["atr"])
                         if pdl_room_ok:
-                            open_trade(state, strat, ticker, "SHORT", price, price + 1.2 * info["atr"], price - 2.4 * info["atr"], current_time)
+                            open_trade(state, strat, ticker, "SHORT", price, price + 1.2 * info["atr"], price - 2.4 * info["atr"], info["atr"], current_time)
+                            entered_this_loop = True
 
         summary_line = " | ".join([f"{s}: ₹{state[s]['daily_pnl']:.0f} ({state[s]['trades_taken']}/3)" for s in STRATEGIES])
         print(f"[{current_time.strftime('%H:%M:%S')}] NIFTY: {regime:7s} | {summary_line}")
@@ -411,7 +434,7 @@ def run_paper_bot():
         if st["trades_taken"] == 0:
             log_trade([now_ist().date(), strat, "NONE", "-", "-", 0, 0, 0, 0, now_ist().strftime("%H:%M:%S"), 0, "NO_SETUP_TRIGGERED", 0.0])
 
-    print("\n=== V4 PARALLEL SESSION COMPLETE ===")
+    print("\n=== V5 PARALLEL SESSION COMPLETE ===")
     for strat in STRATEGIES:
         print(f"  {strat:20s} | Trades: {state[strat]['trades_taken']}/3 | Net Daily P&L: ₹{state[strat]['daily_pnl']:.2f}")
 
